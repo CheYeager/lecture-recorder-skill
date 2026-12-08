@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# Audio & runtime artifacts
+*.mp3
+*.wav
+audio/
+status.json
+segments.jsonl
+STOP
+concat_list.txt
+
+# OS
+.DS_Store
+Thumbs.db

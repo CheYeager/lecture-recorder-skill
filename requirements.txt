@@ -1,1 +1,2 @@
+# Required on Windows (bundles ffmpeg binary); optional on macOS if Homebrew ffmpeg (`brew install ffmpeg`) is installed.
 imageio-ffmpeg>=0.5.0

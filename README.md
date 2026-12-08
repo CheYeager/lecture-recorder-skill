@@ -1,18 +1,28 @@
-# Lecture Recorder Skill (`lecture-recorder`)
+# Lecture Recorder Skill (`lecture-recorder`) — v2.0 Cross-Platform (Windows & macOS)
 
-一个**完全免费、零外部语音 API、超低资源占用**的 Windows 课堂与会议记录 AI Agent Skill（兼容 Antigravity 及标准 `SKILL.md` 智能体框架）。
+一个**完全免费、零外部语音 API、超低资源占用**的 **Windows + macOS** 课堂与会议记录 AI Agent Skill（兼容 Antigravity 及标准 `SKILL.md` 智能体框架）。
 
-> **核心思路**：不依赖昂贵的云端转写额度，也不在本地跑动辄几 GB 的 Whisper/Llama 模型；而是用 **WinMM + `imageio-ffmpeg`** 在后台轻量录制成每 3 分钟一段的 32 kbps MP3，再由具备**原生音频多模态能力**的模型（如 Gemini）直接听写与深度整理，实现**专业术语高精度识别 + 深度结构化笔记**。
+> **核心思路**：不依赖昂贵的云端转写额度，也不在本地跑动辄几 GB 的 Whisper/Llama 模型；而是用 **WinMM（Windows）** 或 **AVFoundation（macOS）** 在后台轻量录制成每 3 分钟一段的 32 kbps MP3，再由具备**原生音频多模态能力**的模型（如 Gemini）直接听写与深度整理，实现**专业术语高精度识别 + 深度结构化笔记**。
 
 ---
 
 ## 为什么这套方案适合上课与会议？
 
 - **完全免费**：无第三方 STT API 费用、无积分限制、不限录音时长。
-- **极低耗电与占用**：后台仅运行一个轻量化 Python WinMM 录音进程，非常适合笔记本在**线下教室**连续上一整上午课。
+- **跨平台开箱即用**：同一套脚本与指令同时支持 **Windows 10/11** 与 **macOS (Apple Silicon / Intel)**。
+- **极低耗电与占用**：后台仅运行轻量化分段录音进程，非常适合笔记本在**线下教室**连续上一整上午课。
 - **断片保护 + 断点续录**：每 3 分钟自动落盘并转码为 MP3；支持 `--auto-resume` 从已有分段编号与时间偏移无缝续录，下课后自动合并成完整录音。
-- **原生听觉对专业课更准**：由多模态模型直接“听” 3 分钟切片音频，中英文混讲、专业名词、公式机制、口误自我纠正都能准确还原，避免传统 ASR 错字导致后续总结失真。
+- **原生听觉对专业课更准**：由多模态模型直接“听” 3 分钟切片音频，中英文混讲、专业名词、公式机制、口误自我纠正都能准确还原。
 - **直接产出复习级笔记**：内置课堂记录与会议纪要双模板，自动生成 **Mermaid 知识脉络图、公式链条、概念数据汇总表、期末复习提纲** 或 **会议待办事项表**。
+
+---
+
+## 平台支持矩阵
+
+| 平台 | 音频采集后端 | FFmpeg / 转码依赖 | 备注 |
+| :--- | :--- | :--- | :--- |
+| **Windows 10 / 11** | 系统原生 `winmm.dll` | `pip install imageio-ffmpeg` | 免配置系统 FFmpeg；内录可选 `立体声混音` |
+| **macOS** | `ffmpeg -f avfoundation`（支持 `sounddevice` 备选） | `brew install ffmpeg`（**无需 pip 安装任何包**） | 首次需在系统设置授予终端/IDE 麦克风权限；内录可配合 `BlackHole 2ch` |
 
 ---
 
@@ -20,43 +30,61 @@
 
 ```text
 lecture-recorder-skill/
-├── SKILL.md                       # Skill 主指令（支持 Antigravity 等兼容 Agent）
+├── SKILL.md                       # Skill 主指令（兼容 Windows & macOS）
 ├── README.md                      # 项目说明文档
-├── requirements.txt               # Python 依赖（仅 imageio-ffmpeg）
+├── requirements.txt               # Python 依赖（Windows 必需 imageio-ffmpeg；macOS 可选）
 ├── LICENSE                        # MIT License
 ├── .gitignore
 ├── scripts/
-│   └── lecture_recorder.py        # Windows WinMM 分段录音 / 状态监控 / 断点续录 / 合并脚本
-└── references/
-    └── note_template.md           # 逐字稿、课堂笔记与会议纪要标准化模板
+│   └── lecture_recorder.py        # 跨平台分段录音 / 状态监控 / 断点续录 / 合并脚本
+├── references/
+│   └── note_template.md           # 逐字稿、课堂笔记与会议纪要标准化模板
+└── tests/
+    └── test_lecture_recorder.py   # 跨平台单元测试与 AVFoundation 模拟流集成测试
 ```
 
 ---
 
-## 环境要求与安装
+## 安装与环境准备
 
-### 1. 环境依赖
-- **操作系统**：Windows 10 / 11（基于系统自带 `winmm.dll` 与 `kernel32.dll`）
-- **Python**：3.10+
-- **Python 包**：仅需 `imageio-ffmpeg`（内置精简版 `ffmpeg` 二进制，无需单独配置系统环境变量）：
+### 方案 A：Windows（PowerShell）
 
-```bash
-pip install -r requirements.txt
-```
+1. 确保已安装 Python 3.10+，安装依赖：
+   ```powershell
+   pip install -r requirements.txt
+   ```
+2. 克隆仓库并将 Skill 复制到全局技能目录 `~/.agents/skills/lecture-recorder/`：
+   ```powershell
+   git clone https://github.com/CheYeager/lecture-recorder-skill.git
+   Set-Location lecture-recorder-skill
 
-### 2. 安装到 Antigravity（全局 Skill）
-先克隆本仓库，再将核心 Skill 文件复制到你的用户技能目录 `~/.agents/skills/lecture-recorder/`（即 `C:\Users\<你的用户名>\.agents\skills\lecture-recorder\`）：
+   $target = "$env:USERPROFILE\.agents\skills\lecture-recorder"
+   New-Item -ItemType Directory -Force -Path "$target\scripts", "$target\references" | Out-Null
+   Copy-Item "SKILL.md" "$target\SKILL.md" -Force
+   Copy-Item "scripts\lecture_recorder.py" "$target\scripts\lecture_recorder.py" -Force
+   Copy-Item "references\note_template.md" "$target\references\note_template.md" -Force
+   ```
 
-```powershell
-git clone https://github.com/CheYeager/lecture-recorder-skill.git
-Set-Location lecture-recorder-skill
+### 方案 B：macOS（zsh / bash）
 
-$target = "$env:USERPROFILE\.agents\skills\lecture-recorder"
-New-Item -ItemType Directory -Force -Path "$target\scripts", "$target\references" | Out-Null
-Copy-Item "SKILL.md" "$target\SKILL.md" -Force
-Copy-Item "scripts\lecture_recorder.py" "$target\scripts\lecture_recorder.py" -Force
-Copy-Item "references\note_template.md" "$target\references\note_template.md" -Force
-```
+1. 通过 Homebrew 安装完整版 `ffmpeg`（内置 `avfoundation` 采集支持，**无需额外 `pip install`**）：
+   ```bash
+   brew install ffmpeg
+   ```
+   > 说明：`imageio-ffmpeg` 的 macOS 预编译包通常不含 `avfoundation` 输入设备支持，因此 macOS 推荐使用 `brew install ffmpeg`；脚本会自动优先查找 `/opt/homebrew/bin/ffmpeg` 与 `/usr/local/bin/ffmpeg`。
+2. 克隆仓库并安装到全局技能目录 `~/.agents/skills/lecture-recorder/`：
+   ```bash
+   git clone https://github.com/CheYeager/lecture-recorder-skill.git
+   cd lecture-recorder-skill
+
+   TARGET="$HOME/.agents/skills/lecture-recorder"
+   mkdir -p "$TARGET/scripts" "$TARGET/references"
+   cp SKILL.md "$TARGET/SKILL.md"
+   cp scripts/lecture_recorder.py "$TARGET/scripts/lecture_recorder.py"
+   cp references/note_template.md "$TARGET/references/note_template.md"
+   ```
+3. **授权麦克风权限**：首次录音时，前往 **系统设置 → 隐私与安全性 → 麦克风**，允许你使用的终端或 IDE（如 Terminal、iTerm2、VS Code、Antigravity）访问麦克风。
+4. **（可选）macOS 录制线上网课系统声音**：安装虚拟声卡 [BlackHole 2ch](https://existential.audio/blackhole/)（`brew install blackhole-2ch`），运行 `--list-devices` 查看其序号并传入 `--device <index>` 即可。
 
 ---
 
@@ -70,26 +98,26 @@ Copy-Item "references\note_template.md" "$target\references\note_template.md" -F
 - **下课 / 散会总结**：`“下课了，停止记录并生成完整课堂笔记和复习提纲”`
 
 ### 独立命令行用法（`lecture_recorder.py`）
-脚本也可单独作为轻量化 Windows 分段录音工具使用：
+脚本也可单独作为跨平台轻量化分段录音工具使用（macOS 请使用 `python3`）：
 
-```powershell
-# 1. 查看可用音频输入设备
+```bash
+# 1. 查看可用音频输入设备（自动识别 WinMM / AVFoundation）
 python scripts/lecture_recorder.py --list-devices
 
 # 2. 开始分段录音（每 180 秒切一段 MP3）
-python scripts/lecture_recorder.py --out-dir ".\session\audio" --title "课程主题" --segment-seconds 180 --device 0
+python scripts/lecture_recorder.py --out-dir "./session/audio" --title "课程主题" --segment-seconds 180 --device 0
 
-# 3. 查询实时状态（含 PID 存活检测、峰值音量、已完成段数）
-python scripts/lecture_recorder.py --out-dir ".\session\audio" --status
+# 3. 查询实时状态（含跨平台 PID 存活检测、峰值音量、已完成段数）
+python scripts/lecture_recorder.py --out-dir "./session/audio" --status
 
 # 4. 中断后无缝续录（自动接续段号与时间轴）
-python scripts/lecture_recorder.py --out-dir ".\session\audio" --title "课程主题" --auto-resume
+python scripts/lecture_recorder.py --out-dir "./session/audio" --title "课程主题" --auto-resume
 
 # 5. 优雅停止并自动合并完整 MP3
-python scripts/lecture_recorder.py --out-dir ".\session\audio" --stop
+python scripts/lecture_recorder.py --out-dir "./session/audio" --stop
 
 # 6. 仅合并已有分段 MP3
-python scripts/lecture_recorder.py --out-dir ".\session\audio" --title "课程主题" --merge-only
+python scripts/lecture_recorder.py --out-dir "./session/audio" --title "课程主题" --merge-only
 ```
 
 ---
@@ -112,7 +140,11 @@ python scripts/lecture_recorder.py --out-dir ".\session\audio" --title "课程�
 
 ## English Summary
 
-**Lecture Recorder Skill** is a free, zero-API-cost Windows audio recording and note-taking skill for AI agents with native multimodal audio support. It captures microphone input via Windows `winmm.dll`, encodes 3-minute 32 kbps MP3 segments in the background via `imageio-ffmpeg`, supports `--list-devices`, `--status`, `--auto-resume`, `--stop`, and `--merge-only`, and guides the agent to transcribe every chunk directly with `read_file` into polished Markdown lecture notes or meeting minutes.
+**Lecture Recorder Skill (v2.0)** is a free, zero-API-cost **Windows & macOS** audio recording and note-taking skill for AI agents with native multimodal audio support:
+
+- **Windows**: captures 16 kHz mono PCM via native `winmm.dll` and encodes 3-minute 32 kbps MP3 segments with `imageio-ffmpeg`.
+- **macOS**: captures via Homebrew `ffmpeg -f avfoundation` (zero pip dependencies required, with optional `sounddevice` fallback) and POSIX PID tracking.
+- Supports `--list-devices`, `--status`, `--auto-resume`, `--stop`, and `--merge-only`, and guides the agent to transcribe every chunk directly with `read_file` into structured Markdown lecture notes or meeting minutes.
 
 ---
 

@@ -1,16 +1,16 @@
-"""Continuous segmented audio recorder using Windows WinMM and ffmpeg."""
+"""Continuous segmented audio recorder for Windows (WinMM) and macOS (AVFoundation)."""
 
 from __future__ import annotations
 
 import argparse
 import ctypes
-from ctypes import wintypes
 from datetime import datetime
 import json
 import math
 import os
 import queue
 import re
+import shutil
 import signal
 import struct
 import subprocess
@@ -19,7 +19,10 @@ import threading
 import time
 import wave
 
-import imageio_ffmpeg
+try:
+    import imageio_ffmpeg
+except ImportError:
+    imageio_ffmpeg = None
 
 SAMPLE_RATE = 16000
 CHANNELS = 1
@@ -37,144 +40,308 @@ PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 ERROR_ACCESS_DENIED = 5
 STILL_ACTIVE = 259
 CHUNK_PATTERN = re.compile(r"^chunk_(\d+)\.mp3$")
+AVFOUNDATION_DEVICE_PATTERN = re.compile(r"\[AVFoundation[^\]]*\]\s+\[(\d+)\]\s+(.+)")
 
 
 def configure_stdio() -> None:
-    """Ensure UTF-8 stdout/stderr on Windows consoles."""
+    """Ensure UTF-8 stdout/stderr on Windows and POSIX consoles."""
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="replace")
 
 
-class WAVEFORMATEX(ctypes.Structure):
-    """Windows WAVEFORMATEX structure."""
+if sys.platform == "win32":
+    from ctypes import wintypes
 
-    _fields_ = [
-        ("wFormatTag", wintypes.WORD),
-        ("nChannels", wintypes.WORD),
-        ("nSamplesPerSec", wintypes.DWORD),
-        ("nAvgBytesPerSec", wintypes.DWORD),
-        ("nBlockAlign", wintypes.WORD),
-        ("wBitsPerSample", wintypes.WORD),
-        ("cbSize", wintypes.WORD),
-    ]
+    class WAVEFORMATEX(ctypes.Structure):
+        """Windows WAVEFORMATEX structure."""
+
+        _fields_ = [
+            ("wFormatTag", wintypes.WORD),
+            ("nChannels", wintypes.WORD),
+            ("nSamplesPerSec", wintypes.DWORD),
+            ("nAvgBytesPerSec", wintypes.DWORD),
+            ("nBlockAlign", wintypes.WORD),
+            ("wBitsPerSample", wintypes.WORD),
+            ("cbSize", wintypes.WORD),
+        ]
+
+    class WAVEHDR(ctypes.Structure):
+        """Windows WAVEHDR structure with 64-bit safe pointer/size fields."""
+
+        _fields_ = [
+            ("lpData", ctypes.c_char_p),
+            ("dwBufferLength", wintypes.DWORD),
+            ("dwBytesRecorded", wintypes.DWORD),
+            ("dwUser", ctypes.c_size_t),
+            ("dwFlags", wintypes.DWORD),
+            ("dwLoops", wintypes.DWORD),
+            ("lpNext", ctypes.c_void_p),
+            ("reserved", ctypes.c_size_t),
+        ]
+
+    class WAVEINCAPSW(ctypes.Structure):
+        """Windows WAVEINCAPSW structure."""
+
+        _fields_ = [
+            ("wMid", wintypes.WORD),
+            ("wPid", wintypes.WORD),
+            ("vDriverVersion", wintypes.UINT),
+            ("szPname", ctypes.c_wchar * 32),
+            ("dwFormats", wintypes.DWORD),
+            ("wChannels", wintypes.WORD),
+            ("wReserved1", wintypes.WORD),
+        ]
+
+    def setup_winmm():
+        """Load winmm.dll and configure 64-bit safe argtypes/restype."""
+        winmm = ctypes.WinDLL("winmm")
+
+        winmm.waveInGetNumDevs.argtypes = []
+        winmm.waveInGetNumDevs.restype = wintypes.UINT
+
+        winmm.waveInGetDevCapsW.argtypes = [
+            ctypes.c_size_t,
+            ctypes.POINTER(WAVEINCAPSW),
+            wintypes.UINT,
+        ]
+        winmm.waveInGetDevCapsW.restype = wintypes.UINT
+
+        winmm.waveInOpen.argtypes = [
+            ctypes.POINTER(ctypes.c_void_p),
+            wintypes.UINT,
+            ctypes.POINTER(WAVEFORMATEX),
+            ctypes.c_size_t,
+            ctypes.c_size_t,
+            wintypes.DWORD,
+        ]
+        winmm.waveInOpen.restype = wintypes.UINT
+
+        for fn_name in (
+            "waveInPrepareHeader",
+            "waveInAddBuffer",
+            "waveInUnprepareHeader",
+        ):
+            fn = getattr(winmm, fn_name)
+            fn.argtypes = [ctypes.c_void_p, ctypes.POINTER(WAVEHDR), wintypes.UINT]
+            fn.restype = wintypes.UINT
+
+        for fn_name in ("waveInStart", "waveInStop", "waveInReset", "waveInClose"):
+            fn = getattr(winmm, fn_name)
+            fn.argtypes = [ctypes.c_void_p]
+            fn.restype = wintypes.UINT
+
+        return winmm
 
 
-class WAVEHDR(ctypes.Structure):
-    """Windows WAVEHDR structure with 64-bit safe pointer/size fields."""
+def _candidate_ffmpeg_paths() -> list[str]:
+    """Return ordered, deduplicated candidate ffmpeg executables."""
+    candidates: list[str] = []
+    env_exe = os.environ.get("IMAGEIO_FFMPEG_EXE")
+    if env_exe:
+        candidates.append(env_exe)
 
-    _fields_ = [
-        ("lpData", ctypes.c_char_p),
-        ("dwBufferLength", wintypes.DWORD),
-        ("dwBytesRecorded", wintypes.DWORD),
-        ("dwUser", ctypes.c_size_t),
-        ("dwFlags", wintypes.DWORD),
-        ("dwLoops", wintypes.DWORD),
-        ("lpNext", ctypes.c_void_p),
-        ("reserved", ctypes.c_size_t),
-    ]
+    which_exe = shutil.which("ffmpeg")
+    if which_exe:
+        candidates.append(which_exe)
+
+    if sys.platform == "darwin":
+        candidates.extend(["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"])
+
+    if imageio_ffmpeg is not None:
+        try:
+            bundled = imageio_ffmpeg.get_ffmpeg_exe()
+            if bundled:
+                candidates.append(bundled)
+        except Exception:
+            pass
+
+    seen: set[str] = set()
+    valid: list[str] = []
+    for path in candidates:
+        norm = os.path.abspath(path) if os.path.sep in path or "/" in path else path
+        if norm in seen:
+            continue
+        seen.add(norm)
+        if os.path.isfile(norm):
+            valid.append(norm)
+    return valid
 
 
-class WAVEINCAPSW(ctypes.Structure):
-    """Windows WAVEINCAPSW structure."""
-
-    _fields_ = [
-        ("wMid", wintypes.WORD),
-        ("wPid", wintypes.WORD),
-        ("vDriverVersion", wintypes.UINT),
-        ("szPname", ctypes.c_wchar * 32),
-        ("dwFormats", wintypes.DWORD),
-        ("wChannels", wintypes.WORD),
-        ("wReserved1", wintypes.WORD),
-    ]
+def resolve_ffmpeg_exe() -> str:
+    """Resolve an ffmpeg binary for transcoding and concatenation."""
+    candidates = _candidate_ffmpeg_paths()
+    if candidates:
+        return candidates[0]
+    if sys.platform == "darwin":
+        raise RuntimeError("ffmpeg not found. Install via: brew install ffmpeg")
+    raise RuntimeError("ffmpeg not found. Install via: pip install imageio-ffmpeg")
 
 
-def setup_winmm():
-    """Load winmm.dll and configure 64-bit safe argtypes/restype."""
-    winmm = ctypes.WinDLL("winmm")
+def ffmpeg_supports_avfoundation(ffmpeg_exe: str) -> bool:
+    """Return True if the given ffmpeg binary includes the avfoundation device."""
+    try:
+        proc = subprocess.run(
+            [ffmpeg_exe, "-hide_banner", "-devices"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    output = f"{proc.stdout}\n{proc.stderr}".lower()
+    return "avfoundation" in output
 
-    winmm.waveInGetNumDevs.argtypes = []
-    winmm.waveInGetNumDevs.restype = wintypes.UINT
 
-    winmm.waveInGetDevCapsW.argtypes = [
-        ctypes.c_size_t,
-        ctypes.POINTER(WAVEINCAPSW),
-        wintypes.UINT,
-    ]
-    winmm.waveInGetDevCapsW.restype = wintypes.UINT
-
-    winmm.waveInOpen.argtypes = [
-        ctypes.POINTER(ctypes.c_void_p),
-        wintypes.UINT,
-        ctypes.POINTER(WAVEFORMATEX),
-        ctypes.c_size_t,
-        ctypes.c_size_t,
-        wintypes.DWORD,
-    ]
-    winmm.waveInOpen.restype = wintypes.UINT
-
-    for fn_name in (
-        "waveInPrepareHeader",
-        "waveInAddBuffer",
-        "waveInUnprepareHeader",
-    ):
-        fn = getattr(winmm, fn_name)
-        fn.argtypes = [ctypes.c_void_p, ctypes.POINTER(WAVEHDR), wintypes.UINT]
-        fn.restype = wintypes.UINT
-
-    for fn_name in ("waveInStart", "waveInStop", "waveInReset", "waveInClose"):
-        fn = getattr(winmm, fn_name)
-        fn.argtypes = [ctypes.c_void_p]
-        fn.restype = wintypes.UINT
-
-    return winmm
+def resolve_macos_capture_ffmpeg() -> str | None:
+    """Return the first ffmpeg binary that supports macOS avfoundation capture."""
+    for exe in _candidate_ffmpeg_paths():
+        if ffmpeg_supports_avfoundation(exe):
+            return exe
+    return None
 
 
 def is_pid_alive(pid: int | None) -> bool:
-    """Return True if a Windows process with the given PID is still active."""
+    """Return True if a process with the given PID is still active."""
     if not pid or pid <= 0:
         return False
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-    kernel32.OpenProcess.restype = wintypes.HANDLE
-    kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
-    kernel32.GetExitCodeProcess.restype = wintypes.BOOL
-    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-    kernel32.CloseHandle.restype = wintypes.BOOL
 
-    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
-    if not handle:
-        # Process exists in another integrity/sandbox context if access is denied.
-        return ctypes.get_last_error() == ERROR_ACCESS_DENIED
+    if sys.platform == "win32":
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not handle:
+            # Process exists in another integrity/sandbox context if access is denied.
+            return ctypes.get_last_error() == ERROR_ACCESS_DENIED
+        try:
+            exit_code = wintypes.DWORD()
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return False
+            return exit_code.value == STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+
     try:
-        exit_code = wintypes.DWORD()
-        if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
-            return False
-        return exit_code.value == STILL_ACTIVE
-    finally:
-        kernel32.CloseHandle(handle)
+        os.kill(int(pid), 0)
+        return True
+    except PermissionError:
+        return True
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return False
 
 
-def enumerate_devices() -> list[dict]:
-    """List all available WinMM waveIn devices."""
-    winmm = setup_winmm()
-    num_devs = winmm.waveInGetNumDevs()
+def parse_avfoundation_audio_devices(stderr_text: str) -> list[dict]:
+    """Parse audio input devices from `ffmpeg -f avfoundation -list_devices true` output."""
     devices: list[dict] = []
-    for idx in range(num_devs):
-        caps = WAVEINCAPSW()
-        name = f"Device {idx}"
-        channels = 0
-        if winmm.waveInGetDevCapsW(idx, ctypes.byref(caps), ctypes.sizeof(caps)) == MMSYSERR_NOERROR:
-            name = caps.szPname
-            channels = int(caps.wChannels)
-        devices.append({"index": idx, "name": name, "channels": channels})
+    in_audio_section = False
+    for line in stderr_text.splitlines():
+        if "AVFoundation audio devices:" in line:
+            in_audio_section = True
+            continue
+        if in_audio_section and "AVFoundation " in line and "devices:" in line:
+            break
+        if not in_audio_section:
+            continue
+        match = AVFOUNDATION_DEVICE_PATTERN.search(line)
+        if match:
+            devices.append(
+                {
+                    "index": int(match.group(1)),
+                    "name": match.group(2).strip(),
+                    "channels": 1,
+                    "backend": "avfoundation",
+                }
+            )
     return devices
 
 
+def enumerate_devices() -> list[dict]:
+    """List available audio input devices on Windows or macOS."""
+    if sys.platform == "win32":
+        winmm = setup_winmm()
+        num_devs = winmm.waveInGetNumDevs()
+        devices: list[dict] = []
+        for idx in range(num_devs):
+            caps = WAVEINCAPSW()
+            name = f"Device {idx}"
+            channels = 0
+            if winmm.waveInGetDevCapsW(idx, ctypes.byref(caps), ctypes.sizeof(caps)) == MMSYSERR_NOERROR:
+                name = caps.szPname
+                channels = int(caps.wChannels)
+            devices.append(
+                {"index": idx, "name": name, "channels": channels, "backend": "winmm"}
+            )
+        return devices
+
+    if sys.platform == "darwin":
+        cap_ffmpeg = resolve_macos_capture_ffmpeg()
+        if cap_ffmpeg:
+            proc = subprocess.run(
+                [cap_ffmpeg, "-hide_banner", "-f", "avfoundation", "-list_devices", "true", "-i", ""],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=15,
+            )
+            return parse_avfoundation_audio_devices(proc.stderr)
+
+        try:
+            import sounddevice as sd
+        except ImportError as exc:
+            raise RuntimeError(
+                "macOS capture requires Homebrew ffmpeg (`brew install ffmpeg`) "
+                "with avfoundation support, or `pip install sounddevice`."
+            ) from exc
+
+        devices = []
+        for idx, dev in enumerate(sd.query_devices()):
+            if int(dev.get("max_input_channels", 0)) > 0:
+                devices.append(
+                    {
+                        "index": idx,
+                        "name": str(dev.get("name", f"Device {idx}")),
+                        "channels": int(dev.get("max_input_channels", 1)),
+                        "backend": "sounddevice",
+                    }
+                )
+        return devices
+
+    try:
+        import sounddevice as sd
+    except ImportError as exc:
+        raise RuntimeError(
+            f"Unsupported platform '{sys.platform}' without sounddevice installed."
+        ) from exc
+
+    return [
+        {
+            "index": idx,
+            "name": str(dev.get("name", f"Device {idx}")),
+            "channels": int(dev.get("max_input_channels", 1)),
+            "backend": "sounddevice",
+        }
+        for idx, dev in enumerate(sd.query_devices())
+        if int(dev.get("max_input_channels", 0)) > 0
+    ]
+
+
 def sanitize_filename(name: str) -> str:
-    """Strip Windows-illegal filename characters and collapse whitespace."""
+    """Strip Windows/macOS-illegal filename characters and collapse whitespace."""
     cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", name.strip())
-    cleaned = re.sub(r"\s+", "_", cleaned).strip(" ._")
+    cleaned = re.sub(r"[\s_]+", "_", cleaned).strip(" ._")
     return cleaned
 
 
@@ -222,7 +389,7 @@ def compute_pcm_levels(pcm_bytes: bytes) -> tuple[int, float]:
 
 
 def atomic_write_json(path: str, payload: dict) -> None:
-    """Atomically write JSON status to disk with Windows file-lock retries."""
+    """Atomically write JSON status to disk with file-lock retries."""
     tmp_path = f"{path}.tmp"
     for attempt in range(5):
         try:
@@ -354,7 +521,7 @@ def merge_mp3_chunks(
         "copy",
         merged_path,
     ]
-    res = subprocess.run(cmd, capture_output=True, text=True)
+    res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if res.returncode != 0:
         cmd_reencode = [
             ffmpeg_exe,
@@ -375,13 +542,554 @@ def merge_mp3_chunks(
             "32k",
             merged_path,
         ]
-        res = subprocess.run(cmd_reencode, capture_output=True, text=True)
+        res = subprocess.run(cmd_reencode, capture_output=True, text=True, encoding="utf-8", errors="replace")
 
     try:
         os.remove(list_path)
     except OSError:
         pass
     return res.returncode == 0 and os.path.isfile(merged_path) and os.path.getsize(merged_path) > 0
+
+
+class SegmentSession:
+    """Shared WAV chunker, MP3 transcoder, status writer, and final MP3 merger."""
+
+    def __init__(
+        self,
+        out_dir: str,
+        ffmpeg_exe: str,
+        merged_mp3_path: str,
+        segment_seconds: int,
+        start_index: int,
+        start_offset_sec: float,
+        pre_existing_chunks: int,
+        device: int,
+        device_name: str,
+        backend_name: str,
+    ) -> None:
+        self.out_dir = out_dir
+        self.ffmpeg_exe = ffmpeg_exe
+        self.merged_mp3_path = merged_mp3_path
+        self.segment_seconds = max(1, segment_seconds)
+        self.segment_target_bytes = self.segment_seconds * BYTES_PER_SECOND
+        self.pre_existing_chunks = pre_existing_chunks
+        self.device = device
+        self.device_name = device_name
+        self.backend_name = backend_name
+
+        self.status_path = os.path.join(out_dir, "status.json")
+        self.segments_path = os.path.join(out_dir, "segments.jsonl")
+
+        self.chunk_index = max(1, start_index)
+        self.chunk_bytes = 0
+        self.chunk_peak = 0
+        self.chunk_rms_sum = 0.0
+        self.chunk_rms_count = 0
+        self.chunk_start_sec = max(0.0, start_offset_sec)
+        self.total_bytes = int(self.chunk_start_sec * BYTES_PER_SECOND)
+        self.session_bytes = 0
+        self.recent_peak = 0
+        self.recent_rms = 0.0
+
+        self.started_dt = datetime.now()
+        self.start_monotonic = time.monotonic()
+
+        self.transcode_queue: queue.Queue[dict | None] = queue.Queue()
+        self.completed_mp3s: list[str] = []
+        self.completed_lock = threading.Lock()
+        self.transcode_errors: list[str] = []
+
+        self.current_wav_path = self._make_wav_path(self.chunk_index)
+        self.current_wav = open_wav_writer(self.current_wav_path)
+        self.finalized = False
+
+        self.worker_thread = threading.Thread(target=self._transcode_worker, daemon=True)
+        self.worker_thread.start()
+
+    def _make_wav_path(self, idx: int) -> str:
+        return os.path.join(self.out_dir, f"chunk_{idx:04d}.wav")
+
+    def _make_mp3_path(self, idx: int) -> str:
+        return os.path.join(self.out_dir, f"chunk_{idx:04d}.mp3")
+
+    def _transcode_worker(self) -> None:
+        while True:
+            item = self.transcode_queue.get()
+            if item is None:
+                self.transcode_queue.task_done()
+                break
+            wav_path = item["wav_path"]
+            mp3_path = item["mp3_path"]
+            cmd = [
+                self.ffmpeg_exe,
+                "-y",
+                "-loglevel",
+                "error",
+                "-i",
+                wav_path,
+                "-ar",
+                str(SAMPLE_RATE),
+                "-ac",
+                str(CHANNELS),
+                "-b:a",
+                "32k",
+                mp3_path,
+            ]
+            proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+            if proc.returncode == 0 and os.path.isfile(mp3_path):
+                try:
+                    os.remove(wav_path)
+                except OSError:
+                    pass
+                record = {
+                    "index": item["index"],
+                    "file": mp3_path,
+                    "start_sec": round(item["start_sec"], 2),
+                    "end_sec": round(item["end_sec"], 2),
+                    "start_time": format_hms(item["start_sec"]),
+                    "end_time": format_hms(item["end_sec"]),
+                    "duration_sec": round(item["duration_sec"], 2),
+                    "peak": item["peak"],
+                    "rms": item["rms"],
+                    "created_at": datetime.now().isoformat(timespec="seconds"),
+                }
+                with open(self.segments_path, "a", encoding="utf-8") as sf:
+                    sf.write(json.dumps(record, ensure_ascii=False) + "\n")
+                with self.completed_lock:
+                    self.completed_mp3s.append(mp3_path)
+            else:
+                self.transcode_errors.append(proc.stderr.strip() or f"ffmpeg exit {proc.returncode}")
+            self.transcode_queue.task_done()
+
+    def _enqueue_current_chunk(self, open_next: bool) -> None:
+        self.current_wav.close()
+        duration_sec = self.chunk_bytes / BYTES_PER_SECOND
+        if self.chunk_bytes > 0:
+            avg_rms = round(self.chunk_rms_sum / self.chunk_rms_count, 2) if self.chunk_rms_count else 0.0
+            self.transcode_queue.put(
+                {
+                    "index": self.chunk_index,
+                    "wav_path": self.current_wav_path,
+                    "mp3_path": self._make_mp3_path(self.chunk_index),
+                    "start_sec": self.chunk_start_sec,
+                    "end_sec": self.chunk_start_sec + duration_sec,
+                    "duration_sec": duration_sec,
+                    "peak": self.chunk_peak,
+                    "rms": avg_rms,
+                }
+            )
+        else:
+            try:
+                os.remove(self.current_wav_path)
+            except OSError:
+                pass
+
+        if open_next:
+            self.chunk_index += 1
+            self.chunk_start_sec += duration_sec
+            self.chunk_bytes = 0
+            self.chunk_peak = 0
+            self.chunk_rms_sum = 0.0
+            self.chunk_rms_count = 0
+            self.current_wav_path = self._make_wav_path(self.chunk_index)
+            self.current_wav = open_wav_writer(self.current_wav_path)
+
+    def feed_pcm(self, pcm_data: bytes) -> None:
+        """Feed 16kHz 16-bit mono PCM bytes into the active chunk and rotate when full."""
+        if not pcm_data:
+            return
+        # Ensure sample alignment (2 bytes per sample)
+        usable = len(pcm_data) - (len(pcm_data) % BYTES_PER_SAMPLE)
+        if usable <= 0:
+            return
+        aligned = pcm_data[:usable]
+
+        offset = 0
+        while offset < usable:
+            remaining_in_chunk = self.segment_target_bytes - self.chunk_bytes
+            take = min(usable - offset, remaining_in_chunk)
+            take -= take % BYTES_PER_SAMPLE
+            if take <= 0:
+                self._enqueue_current_chunk(open_next=True)
+                continue
+            piece = aligned[offset : offset + take]
+            self.current_wav.writeframesraw(piece)
+            peak, rms = compute_pcm_levels(piece)
+            self.recent_peak = peak
+            self.recent_rms = rms
+            if peak > self.chunk_peak:
+                self.chunk_peak = peak
+            self.chunk_rms_sum += rms
+            self.chunk_rms_count += 1
+            self.chunk_bytes += take
+            self.total_bytes += take
+            self.session_bytes += take
+            offset += take
+            if self.chunk_bytes >= self.segment_target_bytes:
+                self._enqueue_current_chunk(open_next=True)
+
+    def write_status(self, state: str, error: str | None = None) -> None:
+        """Write current status payload atomically to status.json."""
+        with self.completed_lock:
+            done_count = len(self.completed_mp3s)
+        payload = {
+            "state": state,
+            "platform": sys.platform,
+            "backend": self.backend_name,
+            "pid": os.getpid(),
+            "device": self.device,
+            "device_name": self.device_name,
+            "started_at": self.started_dt.isoformat(timespec="seconds"),
+            "updated_at": datetime.now().isoformat(timespec="seconds"),
+            "elapsed_sec": round(self.total_bytes / BYTES_PER_SECOND, 2),
+            "wall_elapsed_sec": round(time.monotonic() - self.start_monotonic, 2),
+            "current_chunk": self.chunk_index,
+            "session_completed_chunks": done_count,
+            "total_completed_chunks": self.pre_existing_chunks + done_count,
+            "recent_peak": self.recent_peak,
+            "recent_rms": self.recent_rms,
+            "segment_seconds": self.segment_seconds,
+            "merged_out": self.merged_mp3_path,
+            "transcode_errors": self.transcode_errors[-5:],
+        }
+        if error:
+            payload["error"] = error
+        atomic_write_json(self.status_path, payload)
+
+    def finalize(self, final_state: str = "stopped", error: str | None = None) -> None:
+        """Flush final WAV chunk, finish transcoding, merge MP3s, and write final status."""
+        if self.finalized:
+            return
+        self.finalized = True
+        self.write_status("stopping", error=error)
+        self._enqueue_current_chunk(open_next=False)
+        self.transcode_queue.put(None)
+        self.worker_thread.join(timeout=60)
+
+        all_mp3s = list_chunk_mp3s(self.out_dir)
+        if all_mp3s:
+            merge_mp3_chunks(self.ffmpeg_exe, all_mp3s, self.merged_mp3_path, self.out_dir)
+
+        self.write_status(final_state, error=error)
+
+
+def capture_winmm(
+    session: SegmentSession,
+    device: int,
+    stop_requested: threading.Event,
+    stop_file: str,
+    max_seconds: int,
+) -> int:
+    """Capture audio on Windows using WinMM ring buffers."""
+    winmm = setup_winmm()
+    fmt = WAVEFORMATEX(
+        wFormatTag=WAVE_FORMAT_PCM,
+        nChannels=CHANNELS,
+        nSamplesPerSec=SAMPLE_RATE,
+        nAvgBytesPerSec=BYTES_PER_SECOND,
+        nBlockAlign=CHANNELS * BYTES_PER_SAMPLE,
+        wBitsPerSample=BITS_PER_SAMPLE,
+        cbSize=0,
+    )
+
+    handle = ctypes.c_void_p()
+    res = winmm.waveInOpen(ctypes.byref(handle), device, ctypes.byref(fmt), 0, 0, 0)
+    if res != MMSYSERR_NOERROR:
+        session.finalize(final_state="error", error=f"waveInOpen failed with code {res}")
+        return 1
+
+    buffers = [ctypes.create_string_buffer(BUFFER_BYTES) for _ in range(NUM_BUFFERS)]
+    headers = [
+        WAVEHDR(
+            lpData=ctypes.cast(buf, ctypes.c_char_p),
+            dwBufferLength=BUFFER_BYTES,
+            dwBytesRecorded=0,
+            dwUser=0,
+            dwFlags=0,
+            dwLoops=0,
+            lpNext=None,
+            reserved=0,
+        )
+        for buf in buffers
+    ]
+
+    for hdr in headers:
+        r_prep = winmm.waveInPrepareHeader(handle, ctypes.byref(hdr), ctypes.sizeof(hdr))
+        r_add = winmm.waveInAddBuffer(handle, ctypes.byref(hdr), ctypes.sizeof(hdr))
+        if r_prep != MMSYSERR_NOERROR or r_add != MMSYSERR_NOERROR:
+            winmm.waveInClose(handle)
+            session.finalize(final_state="error", error=f"Buffer setup failed (prep={r_prep}, add={r_add})")
+            return 1
+
+    r_start = winmm.waveInStart(handle)
+    if r_start != MMSYSERR_NOERROR:
+        winmm.waveInClose(handle)
+        session.finalize(final_state="error", error=f"waveInStart failed with code {r_start}")
+        return 1
+
+    session.write_status("recording")
+    buf_cursor = 0
+    last_status_write = 0.0
+
+    try:
+        while not stop_requested.is_set():
+            if os.path.exists(stop_file):
+                stop_requested.set()
+                break
+            if max_seconds > 0 and (time.monotonic() - session.start_monotonic) >= max_seconds:
+                stop_requested.set()
+                break
+
+            processed_any = False
+            for _ in range(NUM_BUFFERS):
+                hdr = headers[buf_cursor]
+                if hdr.dwFlags & WHDR_DONE:
+                    recorded = hdr.dwBytesRecorded
+                    if recorded > 0:
+                        session.feed_pcm(buffers[buf_cursor].raw[:recorded])
+
+                    winmm.waveInUnprepareHeader(handle, ctypes.byref(hdr), ctypes.sizeof(hdr))
+                    hdr.dwFlags = 0
+                    hdr.dwBytesRecorded = 0
+                    winmm.waveInPrepareHeader(handle, ctypes.byref(hdr), ctypes.sizeof(hdr))
+                    winmm.waveInAddBuffer(handle, ctypes.byref(hdr), ctypes.sizeof(hdr))
+
+                    buf_cursor = (buf_cursor + 1) % NUM_BUFFERS
+                    processed_any = True
+                else:
+                    break
+
+            now = time.monotonic()
+            if now - last_status_write >= 2.0:
+                session.write_status("recording")
+                last_status_write = now
+
+            if not processed_any:
+                time.sleep(0.05)
+    finally:
+        winmm.waveInStop(handle)
+        winmm.waveInReset(handle)
+
+        for offset in range(NUM_BUFFERS):
+            idx = (buf_cursor + offset) % NUM_BUFFERS
+            hdr = headers[idx]
+            recorded = hdr.dwBytesRecorded
+            if recorded > 0:
+                session.feed_pcm(buffers[idx].raw[:recorded])
+            winmm.waveInUnprepareHeader(handle, ctypes.byref(hdr), ctypes.sizeof(hdr))
+
+        winmm.waveInClose(handle)
+        session.finalize(final_state="stopped")
+
+    return 0
+
+
+def _format_avfoundation_error(stderr_text: str, returncode: int | None) -> str:
+    """Format a helpful error message for macOS avfoundation capture failures."""
+    lower = stderr_text.lower()
+    if "not authorized" in lower or "operation not permitted" in lower or "permission" in lower:
+        return (
+            "macOS Microphone permission denied. Enable microphone access for your Terminal/IDE in "
+            "System Settings -> Privacy & Security -> Microphone."
+        )
+    cleaned = stderr_text.strip()
+    if cleaned:
+        return cleaned[-500:]
+    return f"ffmpeg avfoundation exited unexpectedly (code={returncode})"
+
+
+def capture_avfoundation(
+    session: SegmentSession,
+    capture_ffmpeg: str,
+    device: int,
+    stop_requested: threading.Event,
+    stop_file: str,
+    max_seconds: int,
+) -> int:
+    """Capture audio on macOS via `ffmpeg -f avfoundation` streaming s16le PCM."""
+    cmd = [
+        capture_ffmpeg,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "avfoundation",
+        "-i",
+        f":{device}",
+        "-ar",
+        str(SAMPLE_RATE),
+        "-ac",
+        str(CHANNELS),
+        "-f",
+        "s16le",
+        "pipe:1",
+    ]
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    except OSError as exc:
+        session.finalize(final_state="error", error=f"Failed to launch ffmpeg avfoundation: {exc}")
+        return 1
+
+    pcm_queue: queue.Queue[bytes | None] = queue.Queue()
+    stderr_lines: list[str] = []
+
+    def read_stdout() -> None:
+        assert proc.stdout is not None
+        try:
+            while True:
+                chunk = proc.stdout.read(BUFFER_BYTES)
+                if not chunk:
+                    break
+                pcm_queue.put(chunk)
+        finally:
+            pcm_queue.put(None)
+
+    def read_stderr() -> None:
+        assert proc.stderr is not None
+        for raw in iter(proc.stderr.readline, b""):
+            text = raw.decode("utf-8", errors="replace").rstrip()
+            if text:
+                stderr_lines.append(text)
+
+    stdout_thread = threading.Thread(target=read_stdout, daemon=True)
+    stderr_thread = threading.Thread(target=read_stderr, daemon=True)
+    stdout_thread.start()
+    stderr_thread.start()
+
+    session.write_status("recording")
+    last_status_write = 0.0
+    unexpected_eof = False
+
+    try:
+        while not stop_requested.is_set():
+            if os.path.exists(stop_file):
+                stop_requested.set()
+                break
+            if max_seconds > 0 and (time.monotonic() - session.start_monotonic) >= max_seconds:
+                stop_requested.set()
+                break
+
+            try:
+                item = pcm_queue.get(timeout=0.05)
+                if item is None:
+                    unexpected_eof = True
+                    break
+                session.feed_pcm(item)
+                while True:
+                    try:
+                        extra = pcm_queue.get_nowait()
+                    except queue.Empty:
+                        break
+                    if extra is None:
+                        unexpected_eof = True
+                        break
+                    session.feed_pcm(extra)
+                if unexpected_eof:
+                    break
+            except queue.Empty:
+                pass
+
+            now = time.monotonic()
+            if now - last_status_write >= 2.0:
+                session.write_status("recording")
+                last_status_write = now
+    finally:
+        if proc.poll() is None:
+            if sys.platform != "win32":
+                try:
+                    proc.send_signal(signal.SIGINT)
+                except OSError:
+                    proc.terminate()
+            else:
+                proc.terminate()
+            try:
+                proc.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=2.0)
+
+        stdout_thread.join(timeout=3.0)
+        stderr_thread.join(timeout=2.0)
+
+        while True:
+            try:
+                rem = pcm_queue.get_nowait()
+            except queue.Empty:
+                break
+            if rem:
+                session.feed_pcm(rem)
+
+        stderr_text = "\n".join(stderr_lines)
+        if unexpected_eof and session.session_bytes == 0 and (proc.returncode not in (0, None) or stderr_text):
+            err_msg = _format_avfoundation_error(stderr_text, proc.returncode)
+            session.finalize(final_state="error", error=err_msg)
+            return 1
+
+        session.finalize(final_state="stopped")
+
+    return 0
+
+
+def capture_sounddevice(
+    session: SegmentSession,
+    device: int,
+    stop_requested: threading.Event,
+    stop_file: str,
+    max_seconds: int,
+) -> int:
+    """Optional fallback capture using python-sounddevice."""
+    try:
+        import sounddevice as sd
+    except ImportError as exc:
+        session.finalize(final_state="error", error=f"sounddevice not installed: {exc}")
+        return 1
+
+    pcm_queue: queue.Queue[bytes] = queue.Queue()
+
+    def audio_callback(indata, _frames, _time_info, _status) -> None:
+        pcm_queue.put(bytes(indata))
+
+    session.write_status("recording")
+    last_status_write = 0.0
+
+    try:
+        with sd.RawInputStream(
+            samplerate=SAMPLE_RATE,
+            channels=CHANNELS,
+            dtype="int16",
+            device=device,
+            blocksize=SAMPLE_RATE // 4,
+            callback=audio_callback,
+        ):
+            while not stop_requested.is_set():
+                if os.path.exists(stop_file):
+                    stop_requested.set()
+                    break
+                if max_seconds > 0 and (time.monotonic() - session.start_monotonic) >= max_seconds:
+                    stop_requested.set()
+                    break
+                try:
+                    chunk = pcm_queue.get(timeout=0.05)
+                    session.feed_pcm(chunk)
+                    while not pcm_queue.empty():
+                        session.feed_pcm(pcm_queue.get_nowait())
+                except queue.Empty:
+                    pass
+
+                now = time.monotonic()
+                if now - last_status_write >= 2.0:
+                    session.write_status("recording")
+                    last_status_write = now
+    except Exception as exc:
+        session.finalize(final_state="error", error=f"sounddevice error: {exc}")
+        return 1
+    finally:
+        while not pcm_queue.empty():
+            session.feed_pcm(pcm_queue.get_nowait())
+        if not session.finalized:
+            session.finalize(final_state="stopped")
+
+    return 0
 
 
 def build_status_summary(out_dir: str, merged_out: str | None = None, title: str | None = None) -> dict:
@@ -408,6 +1116,8 @@ def build_status_summary(out_dir: str, merged_out: str | None = None, title: str
 
     return {
         "state": status.get("state", "unknown" if chunks or segments else "not_started"),
+        "platform": status.get("platform", sys.platform),
+        "backend": status.get("backend"),
         "pid": pid,
         "is_alive": alive,
         "device": status.get("device"),
@@ -458,7 +1168,7 @@ def cmd_stop(out_dir: str, merged_out: str | None, title: str | None, timeout: f
                 needs_merge = True
 
     if needs_merge:
-        ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+        ffmpeg_exe = resolve_ffmpeg_exe()
         merge_mp3_chunks(ffmpeg_exe, chunks, target_merged, out_dir)
         status_path = os.path.join(out_dir, "status.json")
         status_data = read_json_safe(status_path)
@@ -490,7 +1200,7 @@ def cmd_merge_only(out_dir: str, merged_out: str | None, title: str | None) -> i
         return 1
     existing_status = read_json_safe(os.path.join(out_dir, "status.json"))
     target_merged = resolve_merged_path(out_dir, merged_out, title, existing_status)
-    ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+    ffmpeg_exe = resolve_ffmpeg_exe()
     ok = merge_mp3_chunks(ffmpeg_exe, chunks, target_merged, out_dir)
     payload = {
         "ok": ok,
@@ -503,16 +1213,16 @@ def cmd_merge_only(out_dir: str, merged_out: str | None, title: str | None) -> i
 
 
 def run_recorder(args: argparse.Namespace) -> int:
-    """Run the continuous WinMM segmented audio recorder."""
+    """Run the continuous segmented audio recorder on Windows or macOS."""
     out_dir = os.path.abspath(args.out_dir)
     os.makedirs(out_dir, exist_ok=True)
 
     stop_file = os.path.join(out_dir, "STOP")
     status_path = os.path.join(out_dir, "status.json")
-    segments_path = os.path.join(out_dir, "segments.jsonl")
-
     existing_status = read_json_safe(status_path)
-    merged_mp3_path = resolve_merged_path(out_dir, args.merged_out, args.title, existing_status if args.auto_resume else None)
+    merged_mp3_path = resolve_merged_path(
+        out_dir, args.merged_out, args.title, existing_status if args.auto_resume else None
+    )
 
     if os.path.exists(stop_file):
         os.remove(stop_file)
@@ -525,54 +1235,6 @@ def run_recorder(args: argparse.Namespace) -> int:
         start_index = max(start_index, resumed_idx)
         start_offset_sec = max(start_offset_sec, resumed_offset)
 
-    ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
-    winmm = setup_winmm()
-
-    num_devs = winmm.waveInGetNumDevs()
-    if num_devs == 0 or args.device >= num_devs:
-        atomic_write_json(
-            status_path,
-            {
-                "state": "error",
-                "error": f"Invalid audio input device index {args.device} (available: {num_devs}).",
-                "pid": os.getpid(),
-                "merged_out": merged_mp3_path,
-                "updated_at": datetime.now().isoformat(timespec="seconds"),
-            },
-        )
-        return 1
-
-    caps = WAVEINCAPSW()
-    device_name = f"Device {args.device}"
-    if winmm.waveInGetDevCapsW(args.device, ctypes.byref(caps), ctypes.sizeof(caps)) == MMSYSERR_NOERROR:
-        device_name = caps.szPname
-
-    fmt = WAVEFORMATEX(
-        wFormatTag=WAVE_FORMAT_PCM,
-        nChannels=CHANNELS,
-        nSamplesPerSec=SAMPLE_RATE,
-        nAvgBytesPerSec=BYTES_PER_SECOND,
-        nBlockAlign=CHANNELS * BYTES_PER_SAMPLE,
-        wBitsPerSample=BITS_PER_SAMPLE,
-        cbSize=0,
-    )
-
-    handle = ctypes.c_void_p()
-    res = winmm.waveInOpen(ctypes.byref(handle), args.device, ctypes.byref(fmt), 0, 0, 0)
-    if res != MMSYSERR_NOERROR:
-        atomic_write_json(
-            status_path,
-            {
-                "state": "error",
-                "error": f"waveInOpen failed with code {res}",
-                "pid": os.getpid(),
-                "device_name": device_name,
-                "merged_out": merged_mp3_path,
-                "updated_at": datetime.now().isoformat(timespec="seconds"),
-            },
-        )
-        return 1
-
     stop_requested = threading.Event()
 
     def handle_signal(_signum, _frame):
@@ -581,184 +1243,48 @@ def run_recorder(args: argparse.Namespace) -> int:
     signal.signal(signal.SIGINT, handle_signal)
     signal.signal(signal.SIGTERM, handle_signal)
 
-    buffers = [ctypes.create_string_buffer(BUFFER_BYTES) for _ in range(NUM_BUFFERS)]
-    headers = [
-        WAVEHDR(
-            lpData=ctypes.cast(buf, ctypes.c_char_p),
-            dwBufferLength=BUFFER_BYTES,
-            dwBytesRecorded=0,
-            dwUser=0,
-            dwFlags=0,
-            dwLoops=0,
-            lpNext=None,
-            reserved=0,
-        )
-        for buf in buffers
-    ]
-
-    for hdr in headers:
-        r_prep = winmm.waveInPrepareHeader(handle, ctypes.byref(hdr), ctypes.sizeof(hdr))
-        r_add = winmm.waveInAddBuffer(handle, ctypes.byref(hdr), ctypes.sizeof(hdr))
-        if r_prep != MMSYSERR_NOERROR or r_add != MMSYSERR_NOERROR:
-            winmm.waveInClose(handle)
-            atomic_write_json(
-                status_path,
-                {
-                    "state": "error",
-                    "error": f"Buffer setup failed (prep={r_prep}, add={r_add})",
-                    "pid": os.getpid(),
-                    "merged_out": merged_mp3_path,
-                    "updated_at": datetime.now().isoformat(timespec="seconds"),
-                },
-            )
-            return 1
-
-    transcode_queue: queue.Queue[dict | None] = queue.Queue()
-    completed_mp3s: list[str] = []
-    completed_lock = threading.Lock()
-    transcode_errors: list[str] = []
-
-    def transcode_worker() -> None:
-        while True:
-            item = transcode_queue.get()
-            if item is None:
-                transcode_queue.task_done()
-                break
-            wav_path = item["wav_path"]
-            mp3_path = item["mp3_path"]
-            cmd = [
-                ffmpeg_exe,
-                "-y",
-                "-loglevel",
-                "error",
-                "-i",
-                wav_path,
-                "-ar",
-                str(SAMPLE_RATE),
-                "-ac",
-                str(CHANNELS),
-                "-b:a",
-                "32k",
-                mp3_path,
-            ]
-            proc = subprocess.run(cmd, capture_output=True, text=True)
-            if proc.returncode == 0 and os.path.isfile(mp3_path):
-                try:
-                    os.remove(wav_path)
-                except OSError:
-                    pass
-                record = {
-                    "index": item["index"],
-                    "file": mp3_path,
-                    "start_sec": round(item["start_sec"], 2),
-                    "end_sec": round(item["end_sec"], 2),
-                    "start_time": format_hms(item["start_sec"]),
-                    "end_time": format_hms(item["end_sec"]),
-                    "duration_sec": round(item["duration_sec"], 2),
-                    "peak": item["peak"],
-                    "rms": item["rms"],
-                    "created_at": datetime.now().isoformat(timespec="seconds"),
-                }
-                with open(segments_path, "a", encoding="utf-8") as sf:
-                    sf.write(json.dumps(record, ensure_ascii=False) + "\n")
-                with completed_lock:
-                    completed_mp3s.append(mp3_path)
-            else:
-                transcode_errors.append(proc.stderr.strip() or f"ffmpeg exit {proc.returncode}")
-            transcode_queue.task_done()
-
-    worker_thread = threading.Thread(target=transcode_worker, daemon=True)
-    worker_thread.start()
-
-    segment_target_bytes = max(1, args.segment_seconds) * BYTES_PER_SECOND
-    chunk_index = start_index
-    chunk_bytes = 0
-    chunk_peak = 0
-    chunk_rms_sum = 0.0
-    chunk_rms_count = 0
-    total_bytes = int(start_offset_sec * BYTES_PER_SECOND)
-    recent_peak = 0
-    recent_rms = 0.0
-
-    def make_wav_path(idx: int) -> str:
-        return os.path.join(out_dir, f"chunk_{idx:04d}.wav")
-
-    def make_mp3_path(idx: int) -> str:
-        return os.path.join(out_dir, f"chunk_{idx:04d}.mp3")
-
-    current_wav_path = make_wav_path(chunk_index)
-    current_wav = open_wav_writer(current_wav_path)
-    chunk_start_sec = start_offset_sec
-
-    started_dt = datetime.now()
-    start_monotonic = time.monotonic()
-    last_status_write = 0.0
-
-    def enqueue_current_chunk() -> None:
-        nonlocal chunk_index, chunk_bytes, chunk_peak, chunk_rms_sum, chunk_rms_count, chunk_start_sec
-        nonlocal current_wav_path, current_wav
-        current_wav.close()
-        duration_sec = chunk_bytes / BYTES_PER_SECOND
-        if chunk_bytes > 0:
-            avg_rms = round(chunk_rms_sum / chunk_rms_count, 2) if chunk_rms_count else 0.0
-            transcode_queue.put(
-                {
-                    "index": chunk_index,
-                    "wav_path": current_wav_path,
-                    "mp3_path": make_mp3_path(chunk_index),
-                    "start_sec": chunk_start_sec,
-                    "end_sec": chunk_start_sec + duration_sec,
-                    "duration_sec": duration_sec,
-                    "peak": chunk_peak,
-                    "rms": avg_rms,
-                }
-            )
-        else:
-            try:
-                os.remove(current_wav_path)
-            except OSError:
-                pass
-        chunk_index += 1
-        chunk_start_sec += duration_sec
-        chunk_bytes = 0
-        chunk_peak = 0
-        chunk_rms_sum = 0.0
-        chunk_rms_count = 0
-        current_wav_path = make_wav_path(chunk_index)
-        current_wav = open_wav_writer(current_wav_path)
-
-    def write_status(state: str) -> None:
-        with completed_lock:
-            done_count = len(completed_mp3s)
-        payload = {
-            "state": state,
-            "pid": os.getpid(),
-            "device": args.device,
-            "device_name": device_name,
-            "started_at": started_dt.isoformat(timespec="seconds"),
-            "updated_at": datetime.now().isoformat(timespec="seconds"),
-            "elapsed_sec": round(total_bytes / BYTES_PER_SECOND, 2),
-            "wall_elapsed_sec": round(time.monotonic() - start_monotonic, 2),
-            "current_chunk": chunk_index,
-            "session_completed_chunks": done_count,
-            "total_completed_chunks": pre_existing_chunks + done_count,
-            "recent_peak": recent_peak,
-            "recent_rms": recent_rms,
-            "segment_seconds": args.segment_seconds,
-            "merged_out": merged_mp3_path,
-            "transcode_errors": transcode_errors[-5:],
-        }
-        atomic_write_json(status_path, payload)
-
-    r_start = winmm.waveInStart(handle)
-    if r_start != MMSYSERR_NOERROR:
-        current_wav.close()
-        winmm.waveInClose(handle)
+    try:
+        ffmpeg_exe = resolve_ffmpeg_exe()
+    except RuntimeError as exc:
         atomic_write_json(
             status_path,
             {
                 "state": "error",
-                "error": f"waveInStart failed with code {r_start}",
+                "platform": sys.platform,
+                "error": str(exc),
+                "pid": os.getpid(),
+                "merged_out": merged_mp3_path,
+                "updated_at": datetime.now().isoformat(timespec="seconds"),
+            },
+        )
+        print(str(exc), file=sys.stderr)
+        return 1
+
+    try:
+        devices = enumerate_devices()
+    except RuntimeError as exc:
+        atomic_write_json(
+            status_path,
+            {
+                "state": "error",
+                "platform": sys.platform,
+                "error": str(exc),
+                "pid": os.getpid(),
+                "merged_out": merged_mp3_path,
+                "updated_at": datetime.now().isoformat(timespec="seconds"),
+            },
+        )
+        print(str(exc), file=sys.stderr)
+        return 1
+
+    matched_dev = next((d for d in devices if d["index"] == args.device), None)
+    if not devices or matched_dev is None:
+        atomic_write_json(
+            status_path,
+            {
+                "state": "error",
+                "platform": sys.platform,
+                "error": f"Invalid audio input device index {args.device} (available: {len(devices)}).",
                 "pid": os.getpid(),
                 "merged_out": merged_mp3_path,
                 "updated_at": datetime.now().isoformat(timespec="seconds"),
@@ -766,129 +1292,50 @@ def run_recorder(args: argparse.Namespace) -> int:
         )
         return 1
 
-    write_status("recording")
-    buf_cursor = 0
+    device_name = matched_dev["name"]
+    backend_name = matched_dev["backend"]
 
-    try:
-        while not stop_requested.is_set():
-            if os.path.exists(stop_file):
-                stop_requested.set()
-                break
-            if args.max_seconds > 0 and (time.monotonic() - start_monotonic) >= args.max_seconds:
-                stop_requested.set()
-                break
+    session = SegmentSession(
+        out_dir=out_dir,
+        ffmpeg_exe=ffmpeg_exe,
+        merged_mp3_path=merged_mp3_path,
+        segment_seconds=args.segment_seconds,
+        start_index=start_index,
+        start_offset_sec=start_offset_sec,
+        pre_existing_chunks=pre_existing_chunks,
+        device=args.device,
+        device_name=device_name,
+        backend_name=backend_name,
+    )
 
-            processed_any = False
-            for _ in range(NUM_BUFFERS):
-                hdr = headers[buf_cursor]
-                if hdr.dwFlags & WHDR_DONE:
-                    recorded = hdr.dwBytesRecorded
-                    if recorded > 0:
-                        pcm_data = buffers[buf_cursor].raw[:recorded]
-                        current_wav.writeframesraw(pcm_data)
-                        peak, rms = compute_pcm_levels(pcm_data)
-                        recent_peak = peak
-                        recent_rms = rms
-                        if peak > chunk_peak:
-                            chunk_peak = peak
-                        chunk_rms_sum += rms
-                        chunk_rms_count += 1
-                        chunk_bytes += recorded
-                        total_bytes += recorded
+    if sys.platform == "win32":
+        return capture_winmm(session, args.device, stop_requested, stop_file, args.max_seconds)
 
-                    winmm.waveInUnprepareHeader(handle, ctypes.byref(hdr), ctypes.sizeof(hdr))
-                    hdr.dwFlags = 0
-                    hdr.dwBytesRecorded = 0
-                    winmm.waveInPrepareHeader(handle, ctypes.byref(hdr), ctypes.sizeof(hdr))
-                    winmm.waveInAddBuffer(handle, ctypes.byref(hdr), ctypes.sizeof(hdr))
+    if backend_name == "avfoundation":
+        capture_ffmpeg = resolve_macos_capture_ffmpeg()
+        if not capture_ffmpeg:
+            session.finalize(final_state="error", error="avfoundation-capable ffmpeg not found.")
+            return 1
+        return capture_avfoundation(
+            session, capture_ffmpeg, args.device, stop_requested, stop_file, args.max_seconds
+        )
 
-                    if chunk_bytes >= segment_target_bytes:
-                        enqueue_current_chunk()
-
-                    buf_cursor = (buf_cursor + 1) % NUM_BUFFERS
-                    processed_any = True
-                else:
-                    break
-
-            now = time.monotonic()
-            if now - last_status_write >= 2.0:
-                write_status("recording")
-                last_status_write = now
-
-            if not processed_any:
-                time.sleep(0.05)
-    finally:
-        write_status("stopping")
-        winmm.waveInStop(handle)
-        winmm.waveInReset(handle)
-
-        for offset in range(NUM_BUFFERS):
-            idx = (buf_cursor + offset) % NUM_BUFFERS
-            hdr = headers[idx]
-            recorded = hdr.dwBytesRecorded
-            if recorded > 0:
-                pcm_data = buffers[idx].raw[:recorded]
-                current_wav.writeframesraw(pcm_data)
-                peak, rms = compute_pcm_levels(pcm_data)
-                recent_peak = peak
-                recent_rms = rms
-                if peak > chunk_peak:
-                    chunk_peak = peak
-                chunk_rms_sum += rms
-                chunk_rms_count += 1
-                chunk_bytes += recorded
-                total_bytes += recorded
-            winmm.waveInUnprepareHeader(handle, ctypes.byref(hdr), ctypes.sizeof(hdr))
-
-        winmm.waveInClose(handle)
-
-        current_wav.close()
-        final_duration = chunk_bytes / BYTES_PER_SECOND
-        if chunk_bytes > 0:
-            avg_rms = round(chunk_rms_sum / chunk_rms_count, 2) if chunk_rms_count else 0.0
-            transcode_queue.put(
-                {
-                    "index": chunk_index,
-                    "wav_path": current_wav_path,
-                    "mp3_path": make_mp3_path(chunk_index),
-                    "start_sec": chunk_start_sec,
-                    "end_sec": chunk_start_sec + final_duration,
-                    "duration_sec": final_duration,
-                    "peak": chunk_peak,
-                    "rms": avg_rms,
-                }
-            )
-        else:
-            try:
-                os.remove(current_wav_path)
-            except OSError:
-                pass
-
-        transcode_queue.put(None)
-        worker_thread.join(timeout=60)
-
-        all_mp3s = list_chunk_mp3s(out_dir)
-        if all_mp3s:
-            merge_mp3_chunks(ffmpeg_exe, all_mp3s, merged_mp3_path, out_dir)
-
-        write_status("stopped")
-
-    return 0
+    return capture_sounddevice(session, args.device, stop_requested, stop_file, args.max_seconds)
 
 
 def main() -> int:
     configure_stdio()
-    parser = argparse.ArgumentParser(description="Continuous segmented WinMM recorder.")
+    parser = argparse.ArgumentParser(description="Continuous segmented audio recorder (Windows & macOS).")
     parser.add_argument("--out-dir", help="Directory for audio chunks & metadata.")
     parser.add_argument("--merged-out", help="Output path for the merged MP3 file.")
     parser.add_argument("--title", help="Course or meeting title used in default merged filename.")
     parser.add_argument("--segment-seconds", type=int, default=180, help="Chunk duration in seconds.")
-    parser.add_argument("--device", type=int, default=0, help="WinMM waveIn device index.")
+    parser.add_argument("--device", type=int, default=0, help="Audio input device index.")
     parser.add_argument("--max-seconds", type=int, default=0, help="Optional max duration (0=unlimited).")
     parser.add_argument("--start-index", type=int, default=1, help="Starting chunk index.")
     parser.add_argument("--start-offset-sec", type=float, default=0.0, help="Starting elapsed offset in seconds.")
     parser.add_argument("--auto-resume", action="store_true", help="Resume chunk index and offset from existing segments.")
-    parser.add_argument("--list-devices", action="store_true", help="List available WinMM input devices as JSON.")
+    parser.add_argument("--list-devices", action="store_true", help="List available audio input devices as JSON.")
     parser.add_argument("--status", action="store_true", help="Show recorder status and segment summary as JSON.")
     parser.add_argument("--stop", action="store_true", help="Signal recorder to stop, wait, and ensure merged MP3.")
     parser.add_argument("--stop-timeout", type=float, default=45.0, help="Max seconds to wait during --stop.")
@@ -896,8 +1343,12 @@ def main() -> int:
     args = parser.parse_args()
 
     if args.list_devices:
-        print(json.dumps(enumerate_devices(), ensure_ascii=False, indent=2))
-        return 0
+        try:
+            print(json.dumps(enumerate_devices(), ensure_ascii=False, indent=2))
+            return 0
+        except RuntimeError as exc:
+            print(json.dumps({"error": str(exc)}, ensure_ascii=False, indent=2), file=sys.stderr)
+            return 1
 
     if not args.out_dir:
         parser.error("--out-dir is required unless --list-devices is specified.")
